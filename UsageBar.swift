@@ -13,6 +13,19 @@ struct Usage {
     var plan: String? = nil
     var meters: [Meter] = []
     var error: String? = nil  // shown instead of meters
+    var stale: String? = nil  // shown above meters when they're old data
+    var retryAfter: Double? = nil // seconds, set on HTTP 429
+}
+
+// On a 429 keep the last good numbers (marked stale) instead of blanking the card to "?".
+func keepOnRateLimit(old: Usage, new: Usage, since: Date) -> Usage {
+    guard new.retryAfter != nil, !old.meters.isEmpty else { return new }
+    if old.stale != nil { return old } // already stale, keep the original time
+    let f = DateFormatter(); f.dateFormat = "HH:mm"
+    var u = old
+    u.label += "*"
+    u.stale = "Rate-limited, showing data from " + f.string(from: since)
+    return u
 }
 
 // Runs a CLI with a kill timer; returns combined output.
@@ -67,6 +80,10 @@ func fetchClaude() -> Usage {
         let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
         if code == 200, let data = data { result = parseClaude(data) }
         else if code == 401 { result.error = "Login expired, open Claude Code once" }
+        else if code == 429 {
+            result.error = "Rate-limited (HTTP 429), retrying"
+            result.retryAfter = Double((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 300
+        }
         else { result.error = err?.localizedDescription ?? "HTTP \(code)" }
         done.signal()
     }.resume()
@@ -119,6 +136,9 @@ struct Card: View {
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(tint.opacity(0.15), in: Capsule())
                 }
+            }
+            if let s = usage.stale {
+                Label(s, systemImage: "clock").font(.system(size: 11))
             }
             if let err = usage.error {
                 Label(err, systemImage: "exclamationmark.triangle").font(.system(size: 11)).foregroundColor(.secondary)
@@ -207,10 +227,7 @@ class App: NSObject, NSApplicationDelegate {
     }
 
     @objc func refresh() {
-        DispatchQueue.global().async {
-            let c = fetchClaude()
-            DispatchQueue.main.async { self.claude = c; self.updated = Date(); self.render() }
-        }
+        refreshClaude()
         DispatchQueue.global().async {
             let k = parseKiro(run(kiroCLI, ["chat", "--no-interactive", "--v2", "--trust-tools=", "/usage"]))
             DispatchQueue.main.async { self.kiro = k; self.render() }
@@ -218,8 +235,27 @@ class App: NSObject, NSApplicationDelegate {
         render()
     }
 
+    func refreshClaude() {
+        DispatchQueue.global().async {
+            let c = fetchClaude()
+            DispatchQueue.main.async {
+                self.claude = keepOnRateLimit(old: self.claude, new: c, since: self.updated)
+                if c.retryAfter == nil { self.updated = Date() }
+                // retry sooner than the 5-min timer if the server allows it (never under 60 s)
+                if let ra = c.retryAfter, ra < 300 {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + max(ra, 60)) { self.refreshClaude() }
+                }
+                self.render()
+            }
+        }
+    }
+
     func render() {
         item.button?.title = " C \(claude.label) · K \(kiro.label)"
+        // read by the MTMR Touch Bar widget, so it doesn't fetch usage a second time
+        let dir = NSHomeDirectory() + "/Library/Application Support/UsageBar"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        try? "C \(claude.label) · K \(kiro.label)".write(toFile: dir + "/touchbar.txt", atomically: true, encoding: .utf8)
         host.rootView = Panel(claude: claude, kiro: kiro, updated: updated)
         host.frame = NSRect(origin: .zero, size: host.fittingSize)
     }
@@ -243,6 +279,12 @@ if args.contains("--selftest") {
     let c = parseClaude(Data(#"{"five_hour":{"utilization":4.0,"resets_at":"2026-12-06T15:39:59.747097+00:00"},"seven_day":{"utilization":29.0,"resets_at":"2026-12-08T10:59:59.7+00:00"}}"#.utf8))
     precondition(c.label == "4%" && c.meters.count == 2 && c.meters[1].pct == 29 && c.meters[1].note.hasPrefix("Resets "), "\(c)")
     precondition(parseClaude(Data(#"{"type":"error"}"#.utf8)).error != nil)
+    let limited = Usage(label: "?", error: "429", retryAfter: 300)
+    let kept = keepOnRateLimit(old: c, new: limited, since: Date())
+    precondition(kept.label == "4%*" && kept.meters.count == 2 && kept.error == nil && kept.stale != nil, "\(kept)")
+    precondition(keepOnRateLimit(old: kept, new: limited, since: Date()).label == "4%*") // no "4%**"
+    precondition(keepOnRateLimit(old: Usage(), new: limited, since: Date()).error == "429") // nothing to keep
+    precondition(keepOnRateLimit(old: kept, new: c, since: Date()).label == "4%") // fresh data wins
     let k = parseKiro("\u{1B}[1mEstimated Usage | resets on 2027-01-01 | KIRO PRO+\u{1B}[0m\nCredits (12.50 of 2000 covered in plan), 0.6%\nOverages: Disabled")
     precondition(k.label == "1%" && k.plan == "KIRO PRO+" && k.meters[0].pct == 0.6
                  && k.meters[0].note == "12.50 of 2000 credits · Resets 2027-01-01", "\(k)")
